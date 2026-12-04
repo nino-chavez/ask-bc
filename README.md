@@ -28,7 +28,7 @@ This implementation targets BigCommerce as the integration surface — see [Tech
 - **Chat with your store data** — ask about orders, products, customers, promotions
 - **29 BC API tools** — 22 read tools + 7 write tools against real BC REST APIs
 - **Generative UI** — 7 React block components rendered inline in the chat (KPICard, DataTable, ProductCard, OrderTimeline, InventoryBar, SparklineChart, ErrorCard)
-- **Write operations** — create coupons, update inventory, toggle visibility, update pricing — with a two-turn confirmation pattern before any mutation
+- **Write operations** — create coupons, update inventory, toggle visibility, update pricing — each held until you click Approve on a card showing the current and new values
 - **App Extension panels** — contextual "Ask BC" on Orders and Products pages
 - **Chat history** — persists across sessions via IndexedDB
 - **BC help docs** — answers "how do I..." questions with links
@@ -55,7 +55,7 @@ Ask BC is a hybrid: the Next.js app on Vercel handles OAuth, the BC admin iframe
 The Worker runs a Durable Object per store (`AskBC extends Think`). On each chat turn:
 1. The Worker resolves per-store credentials from Upstash Redis
 2. Read tools execute inside a Codemode sandbox — the model writes TypeScript that chains BC API calls, and Codemode executes it in a Dynamic Worker
-3. Write tools run outside the sandbox with a two-turn confirmation gate (preview then execute)
+3. Write tools run outside the sandbox and the Worker holds each one until the merchant clicks Approve
 4. The model emits `block`-fenced JSON that the Next.js client parses and renders as inline React components
 
 For detailed architecture docs and diagrams, see [docs/architecture/README.md](docs/architecture/README.md).

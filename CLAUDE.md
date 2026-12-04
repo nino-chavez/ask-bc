@@ -94,9 +94,9 @@ Ignore these directories when analyzing code:
 3. `AskBC.beforeTurn()` resolves per-store credentials from Redis, injects entity context if present
 4. Default model: Haiku 4.5. Continuation turns: Sonnet 4.6
 5. Read tools execute inside Codemode sandbox — model writes TypeScript, Codemode runs it in a Dynamic Worker
-6. Write tools execute outside the sandbox with two-turn confirmation (confirmed=false preview, then confirmed=true execute)
+6. Write tools execute outside the sandbox. The Worker holds each one until the merchant clicks Approve on a card
 7. Agent emits `block`-fenced JSON in the response text; client parser extracts and renders React components inline
-8. Audit log for writes stored in DO SQLite (`write_audit` table)
+8. Audit log for writes stored in DO SQLite (`tool_audit` table)
 9. Chat history visible across turns via Durable Object session state
 
 ### Fallback Chat Path (Vercel — legacy)
@@ -119,7 +119,7 @@ Read tools are exposed as `codemode.*` functions. The model writes a TypeScript 
 **Write tools** (7 total) — top-level tools outside the sandbox:
 `createCoupon`, `updateProductInventory`, `setProductVisibility`, `updateProductPrice`, `deleteCoupon`, `updateOrderStatus`, `createProduct`
 
-Each write tool has a `confirmed: boolean` parameter. The model must call with `confirmed: false` first (returns a preview), then call again with `confirmed: true` after the merchant confirms. This is enforced at the prompt level and structurally — write tools are never registered inside the Codemode sandbox.
+Write tools live in `workers/agent-runtime/src/writes.ts` and go through `gatedTool()`, which holds the call (`needsApproval`) until the merchant clicks Approve. One approval runs once, for the exact arguments on the card, and is refused if the store's values moved. Never add a tool argument that approves a write, and never register a write tool inside the Codemode sandbox. Run `npm test` in `workers/agent-runtime` after changing this.
 
 ### Two-Model Strategy
 - `getModel()` returns Haiku 4.5 (`claude-haiku-4-5-20251001`) — default for all turns
@@ -130,7 +130,7 @@ Each write tool has a `confirmed: boolean` parameter. The model must call with `
 ### Security Architecture
 - **S-1:** JWT auth on Worker agent routes — storeHash claim validated against DO room on WebSocket upgrade
 - **S-2:** CORS restricted to `APP_ORIGIN` — no wildcard
-- **S-3:** Two-turn write confirmation — write tools structurally excluded from Codemode sandbox
+- **S-3:** Host-enforced write approval — write tools structurally excluded from Codemode sandbox
 - **S-4:** Per-store credentials from Upstash Redis — resolved at runtime per Durable Object
 - **S-5:** `/smoke` endpoint gated in production (403 when `APP_ORIGIN` is not localhost)
 - **S-7:** AES-256-GCM token encryption at rest in Redis — shared `CREDENTIAL_ENCRYPTION_KEY` between Vercel and Worker

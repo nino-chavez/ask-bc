@@ -56,7 +56,9 @@ Expected response shape:
 
 Craft a question that is likely to cause a tool error on first attempt (unusual sort field, ambiguous filter). Verify `modelsUsed` becomes `["haiku-4-5", "sonnet-4-6"]` on retry.
 
-### Testing the write preview pattern
+### Testing the write approval gate
+
+Run `npm test` in `workers/agent-runtime`. It checks that nothing is written without an approval, that one approval runs once, and that moved values and store errors are reported correctly.
 
 Write tools are NOT accessible via the `/smoke` endpoint — `smokeAsk()` goes through the real chat loop which uses `getTools()` including write tools, but you'd need to craft a message that triggers a write. Easier to test via the full chat UI.
 
@@ -121,10 +123,10 @@ Load the chat interface via the dev session (or real BC OAuth flow) and verify t
 
 | Scenario | What to check |
 |----------|---------------|
-| "Create a 10% off coupon called TEST10" | Preview card shown first; confirm with "yes"; verify coupon appears in BC admin; check audit log in DO SQLite |
-| "Set product 123 inventory to 50" | Preview shown with product_id and new level; confirm; verify in BC admin |
-| "Unpublish product 456" | Preview shown; confirm; product marked not visible in BC admin |
-| "Delete coupon TEST10" | Preview warns this cannot be undone; confirm; coupon gone from BC admin |
+| "Create a 10% off coupon called TEST10" | Card says "Needs your approval" and the coupon is not in BC admin yet; click Approve; card says "Done"; verify coupon appears in BC admin; check audit log in DO SQLite |
+| "Set product 123 inventory to 50" | Card shows the product name, current and new stock; click Approve; verify in BC admin |
+| "Unpublish product 456" | Card shows current and new visibility; click Approve; product marked not visible in BC admin |
+| "Delete coupon TEST10" | Card says this can't be undone; click "Approve and delete"; coupon gone from BC admin |
 
 **App Extension context:**
 

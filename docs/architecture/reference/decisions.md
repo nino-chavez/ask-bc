@@ -45,6 +45,7 @@ Evidence labels:
   - Fetched 2026-11-07. The AI SDK supports tool approval: a tool call can end in an approval request, and the app answers with an approval response. Per-tool `needsApproval` still works but is deprecated in favor of `toolApproval`. <https://ai-sdk.dev/docs/ai-sdk-core/tools-and-tool-calling#tool-execution-approval>
   - Fetched 2026-11-07. In `@cloudflare/codemode` 0.5.x, a tool marked `requiresApproval: true` pauses `execute()` until `approve()` or `reject()` runs. Tools can carry a `revert` for rollback.
   - Read 2026-11-07, Ask BC source. Write tools take a `confirmed` boolean that the model sets. The system prompt tells it to preview first, but no host check stops `confirmed: true` on the first call. A code comment in `index.ts` claims `needsApproval: true`; no tool definition uses it.
+  - Changed 2026-12-04. Ask BC now holds every write with `needsApproval` and ties the approval to a stored preview. `@cloudflare/think` 0.2.4 drops a tool result that belongs to an earlier message, so the Worker saves the outcome on the card itself (`showOutcome()` in `index.ts`).
 - **Revisit when:** never for the invariant. The mechanism can change.
 
 ## D-5 Writes stay out of the read sandbox unless the sandbox can pause

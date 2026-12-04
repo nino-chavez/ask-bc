@@ -70,7 +70,7 @@ For a database source, expose one read-only `query` function bound to a SELECT-o
 
 ## 5. Build the write gate
 
-Implement the gate from [technical.md § Write gate](technical.md#6-write-gate) with a host-enforced primitive: AI SDK tool approval, or codemode `requiresApproval`. Do not copy Ask BC's `confirmed` boolean.
+Implement the gate from [technical.md § Write gate](technical.md#6-write-gate) with a host-enforced primitive: AI SDK tool approval, or codemode `requiresApproval`. Ask BC's `gatedTool()` in `workers/agent-runtime/src/writes.ts` is a working example. Never use a `confirmed` argument the model can set.
 
 - The preview card shows the operation, the target and the new values.
 - Approve and Reject are UI events that reach the host, not chat messages the model reads.

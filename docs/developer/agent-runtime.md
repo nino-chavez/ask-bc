@@ -1,6 +1,6 @@
 # Agent Runtime — Cloudflare Worker
 
-The Cloudflare Worker at `workers/agent-runtime/` is the execution substrate for the Ask BC agent. The browser connects to it directly via WebSocket. It runs the agentic loop using Project Think as the base class, executes read tool scripts inside Codemode sandboxes (Dynamic Workers), and enforces a two-turn confirmation pattern for all write operations.
+The Cloudflare Worker at `workers/agent-runtime/` is the execution substrate for the Ask BC agent. The browser connects to it directly via WebSocket. It runs the agentic loop using Project Think as the base class, executes read tool scripts inside Codemode sandboxes (Dynamic Workers), and holds every write until the merchant approves it.
 
 Architecture rationale lives in [ADR-001](../architecture/decisions/001-codemode-agent-runtime.md). This document covers operational details: how to run, test, extend, and deploy the Worker.
 
@@ -131,13 +131,16 @@ Defined in `buildReadTools(env, bc)`. Registered inside `createExecuteTool()` so
 
 ### Write Tools (7)
 
-Defined in `buildWriteTools(env, bc, auditLog)`. Registered as top-level tools **outside** the Codemode sandbox — the model calls them directly as tool calls, not from inside a generated script. Write tools are structurally unavailable inside Codemode.
+Defined in `workers/agent-runtime/src/writes.ts` and built by `buildWriteTools(bc, scopes, previews, audit)`. Registered as top-level tools **outside** the Codemode sandbox — the model calls them directly as tool calls, not from inside a generated script. Write tools are structurally unavailable inside Codemode.
 
-Each write tool has a `confirmed: boolean` parameter. The two-turn pattern is enforced at the prompt level:
+Every write waits for the merchant to click **Approve** on a card. The Worker enforces this; the model cannot approve its own change:
 
-1. First call with `confirmed: false` — returns a `{status: "preview", ...}` object, no mutation
-2. Model shows the preview to the merchant and asks for confirmation
-3. After merchant confirms, model calls again with `confirmed: true` — executes and logs to audit
+1. The model calls the tool. `needsApproval` reads the current values, stores a preview in the `write_preview` table and holds the call
+2. The browser reads the stored preview with `getWritePreview()` and shows current and new values, what it takes to undo the change, and Approve and Decline buttons
+3. On Approve, the Worker uses up the stored preview and reads the current values again. If they moved, it refuses the change
+4. The store's answer is saved on the card: **Done**, **Not changed** (refused before anything was sent) or **Not confirmed** (the store returned an error, so the merchant should check)
+
+One approval runs once, and only for the arguments on the card.
 
 | Tool | BC API | What It Does |
 |------|--------|-------------|
@@ -149,7 +152,7 @@ Each write tool has a `confirmed: boolean` parameter. The two-turn pattern is en
 | `updateOrderStatus` | V2 `PUT /orders/{id}` | Set status_id on an order |
 | `createProduct` | V3 `POST /catalog/products` | Create a new product listing |
 
-All confirmed writes are logged to the Durable Object's SQLite `write_audit` table via `logWrite()`.
+Every write sent to the store is logged to the Durable Object's SQLite `tool_audit` table via `logTool()`, whether it was applied or the store returned an error.
 
 ## Adding a New Read Tool
 
@@ -179,7 +182,7 @@ Write specific descriptions — the model reads them to decide what to call and 
 |----|---------|---------------|
 | S-1 | JWT auth on agent routes | `jwtVerify()` on WebSocket upgrade; storeHash claim validated against DO room name |
 | S-2 | CORS locked to APP_ORIGIN | `corsHeaders()` returns exact origin, not `*`; applied to all responses |
-| S-3 | Two-turn write confirmation | Write tools structurally absent from Codemode; `confirmed` boolean enforced at prompt + tool level |
+| S-3 | Host-enforced write approval | Write tools structurally absent from Codemode; the Worker holds each call until the merchant approves its card |
 | S-4 | Per-store credentials from Redis | `resolveStoreCredentials()` looks up `ask-bc:store:{hash}` at turn start; no hardcoded tokens |
 | S-5 | Smoke endpoint blocked in production | 403 when `APP_ORIGIN` is not localhost |
 | S-7 | AES-256-GCM token encryption at rest | Vercel encrypts on write; Worker decrypts on read; 256-bit key in `CREDENTIAL_ENCRYPTION_KEY` |

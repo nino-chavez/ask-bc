@@ -93,7 +93,7 @@ sequenceDiagram
     B->>B: Block parser extracts block, renders InventoryBar component
 ```
 
-## Worker Data Flow: Write Operation (Two-Turn)
+## Worker Data Flow: Write Operation (Approval Gate)
 
 ```mermaid
 sequenceDiagram
@@ -103,14 +103,18 @@ sequenceDiagram
     participant DB as DO SQLite
 
     B->>DO: "Create a 20% off coupon code SUMMER20"
-    DO->>DO: Model calls createCoupon(confirmed=false, ...)
-    DO-->>B: Preview: {status: "preview", operation: "createCoupon", args: {...}}
-    B->>B: Renders preview in chat, asks merchant to confirm
-    B->>DO: Merchant replies "yes, create it"
-    DO->>DO: Model calls createCoupon(confirmed=true, ...)
+    DO->>DO: Model calls createCoupon(...)
+    DO->>DB: INSERT write_preview (arguments, current and new values)
+    DO-->>B: Approval request (the call is held)
+    B->>DO: getWritePreview(toolCallId)
+    B->>B: Shows the card with Approve and Decline
+    B->>DO: Merchant clicks Approve
+    DO->>DB: Use up the preview (one approval runs once)
+    DO->>DO: Re-read current values, refuse if they moved
     DO->>BC: POST /v2/coupons {code: "SUMMER20", type: "percentage_discount", amount: "20", ...}
     BC-->>DO: {id: 42, code: "SUMMER20", ...}
-    DO->>DB: INSERT write_audit (store_hash, tool_name, input_json, result_json, created_at)
+    DO->>DB: INSERT tool_audit, save the outcome on the card
+    DO-->>B: Card shows "Done"
     DO-->>B: "Coupon SUMMER20 created successfully."
 ```
 
@@ -167,7 +171,7 @@ sequenceDiagram
 ### Decision 3: Write Tools Outside the Sandbox
 
 - **Context:** Codemode gives the model arbitrary code execution within the sandbox. Write operations must not be reachable from arbitrary code.
-- **Decision:** Write tools are registered as top-level AI SDK tools, not inside `createExecuteTool()`. The Codemode sandbox only sees read tools. Write tools enforce a `confirmed: boolean` two-turn pattern at the tool implementation level.
+- **Decision:** Write tools are registered as top-level AI SDK tools, not inside `createExecuteTool()`. The Codemode sandbox only sees read tools. Write tools are held by the Worker (`needsApproval`) until the merchant clicks Approve, and the approval is tied to the previewed arguments and current values.
 - **Consequences:** Structural isolation of reads from writes. The model can only write by making explicit top-level tool calls that flow through the approval gate. Even if a Codemode script attempted `codemode.createCoupon()`, the function would not exist in the sandbox.
 
 ### Decision 4: AES-256-GCM Credential Encryption at Rest

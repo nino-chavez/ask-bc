@@ -189,7 +189,12 @@ Code blocks always use `{colors.code.bg}` / `{colors.code.text}` — a deliberat
 
 ## Write-Operation Pattern
 
-Ask BC has 7 write tools (create coupons, update inventory, toggle visibility, etc.). All writes use a **two-turn confirmation** before mutation. The confirmation card is an `ErrorCard`-shaped block (same tokens) tinted with `{colors.primary}` rather than `{colors.error}` — the visual weight signals "this is consequential" while staying on-brand.
+Ask BC has 7 write tools (create coupons, update inventory, toggle visibility, etc.). The Worker holds each one until the merchant clicks Approve on a card (`WriteApproval.tsx`).
+
+- The card names the change in plain words, shows current and new values side by side, and says what it takes to undo it.
+- The label and left bar show where the change stands: amber for **Needs your approval**, green for **Done**, red for **Not changed** and **Not confirmed**, grey for **Declined** and work in progress.
+- **Done** appears only after the store confirms. A preview never uses success wording or green.
+- A change that can't be undone gets a red approve button that names the action, such as "Approve and delete".
 
 ## Context-Aware Panels
 

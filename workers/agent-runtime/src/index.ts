@@ -1,6 +1,6 @@
 import { Think } from "@cloudflare/think";
 import { createExecuteTool } from "@cloudflare/think/tools/execute";
-import { routeAgentRequest } from "agents";
+import { callable, routeAgentRequest } from "agents";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { tool, type LanguageModel } from "ai";
 import { z } from "zod";
@@ -9,6 +9,7 @@ import { renderBlockCatalog } from "./blocks.js";
 import { searchBcDocs } from "./doc-search.js";
 import { resolveStoreCredentials, type StoreCredentials } from "./credentials.js";
 import { Session } from "agents/experimental/memory/session";
+import { buildWriteTools, type AuditEntry, type PreviewStore, type WriteOutcome, type WritePreview } from "./writes.js";
 import { jwtVerify } from "jose";
 import { Redis } from "@upstash/redis/cloudflare";
 
@@ -36,12 +37,9 @@ interface Env {
 // Architecture: READ TOOLS go inside the codemode sandbox so the model
 // can chain them in a single generated script with Promise.all, joins,
 // and in-memory aggregation. WRITE TOOLS are TOP-LEVEL tools the model
-// calls directly, using the two-turn `confirmed` pattern below. That
-// gate is prompt-enforced: the model sets `confirmed` itself, so no host
-// check blocks a first-call `confirmed: true`. The sandbox never sees
-// write tools, so the model cannot write from inside codemode. See
-// docs/architecture/reference/decisions.md D-4 for the host-enforced
-// target.
+// calls directly. The host holds each one until the merchant approves it;
+// see writes.ts. The sandbox never sees write tools, so the model cannot
+// write from inside codemode.
 
 // Tiny helper: unwrap openapi-fetch's {data, error} tuple into either
 // the data or a thrown error with the spec path for debuggability.
@@ -476,261 +474,6 @@ function buildReadTools(env: Env, bc: ReturnType<typeof createBcClients>) {
   };
 }
 
-// ─── Write tools — TWO-TURN PATTERN [S-3] ─────────────────────────
-//
-// NOT inside the codemode sandbox. Each write tool has a `confirmed`
-// boolean. On the first call (confirmed=false), the tool returns a
-// preview without executing. On the second call after user confirmation
-// (confirmed=true), the tool executes and logs to the audit table.
-//
-// The system prompt teaches the model: call with confirmed=false first,
-// show the preview, then only call with confirmed=true after the
-// merchant explicitly confirms in the chat.
-
-// Map each write tool to the BC OAuth scope that permits it. If the
-// store's token doesn't carry the needed scope (and isn't wildcard),
-// the tool is filtered out of the model's tool manifest. This keeps
-// the model from even attempting writes the token can't satisfy, and
-// enforces least-privilege at the tool-registration boundary.
-const WRITE_TOOL_SCOPES: Record<string, string> = {
-  createCoupon: "store_v2_marketing",
-  deleteCoupon: "store_v2_marketing",
-  updateProductInventory: "store_v2_products",
-  setProductVisibility: "store_v2_products",
-  updateProductPrice: "store_v2_products",
-  createProduct: "store_v2_products",
-  updateOrderStatus: "store_v2_orders",
-};
-
-function hasScope(scopeString: string, required: string): boolean {
-  const scopes = scopeString.split(/\s+/);
-  return scopes.includes(required) || scopes.includes("store_v2_default");
-}
-
-function filterWriteToolsByScope<T extends Record<string, unknown>>(
-  writeTools: T,
-  scopeString: string,
-): Partial<T> {
-  const filtered: Record<string, unknown> = {};
-  for (const [name, tool] of Object.entries(writeTools)) {
-    const requiredScope = WRITE_TOOL_SCOPES[name];
-    if (!requiredScope || hasScope(scopeString, requiredScope)) {
-      filtered[name] = tool;
-    }
-  }
-  return filtered as Partial<T>;
-}
-
-function buildWriteTools(env: Env, bc: ReturnType<typeof createBcClients>, auditLog: (entry: AuditEntry) => void) {
-  const u = unwrap;
-
-  return {
-    createCoupon: tool({
-      description:
-        "Create a new coupon code. FIRST call with confirmed=false to preview. Show the preview to the merchant. ONLY call with confirmed=true after the merchant explicitly confirms. Coupons are manual codes the shopper enters at checkout.",
-      inputSchema: z.object({
-        confirmed: z.boolean().default(false).describe("false = preview only, true = execute the write"),
-        name: z.string(),
-        code: z.string().describe("The code customers enter at checkout"),
-        type: z.enum(["per_item_discount", "per_total_discount", "shipping_discount", "free_shipping", "promotion", "percentage_discount"]),
-        amount: z.string().describe("Discount amount as a string"),
-        min_purchase: z.string().optional(),
-        expires: z.string().optional().describe("ISO 8601 expiry date"),
-        enabled: z.boolean().default(true),
-        max_uses: z.number().int().optional(),
-        max_uses_per_customer: z.number().int().optional(),
-        applies_to: z.object({ entity: z.enum(["products", "categories"]), ids: z.array(z.number().int()) }).optional(),
-      }),
-      execute: async (input) => {
-        const { confirmed, ...args } = input;
-        const body = { ...args, applies_to: args.applies_to ?? { entity: "categories" as const, ids: [0] } };
-
-        if (!confirmed) {
-          return { status: "preview", message: "This will create a coupon. Ask the merchant to confirm before calling with confirmed=true.", operation: "createCoupon", args: body };
-        }
-
-        const result = u(
-          await bc.marketing.POST("/coupons", {
-            params: { header: { Accept: "application/json", "Content-Type": "application/json" } },
-            body: body as never,
-          }),
-          "POST /v2/coupons",
-        );
-        auditLog({ tool: "createCoupon", input: body, result, timestamp: new Date().toISOString() });
-        return result;
-      },
-    }),
-
-    updateProductInventory: tool({
-      description:
-        "Adjust inventory level. FIRST call with confirmed=false to preview, then confirmed=true after merchant confirms.",
-      inputSchema: z.object({
-        confirmed: z.boolean().default(false),
-        product_id: z.number().int().positive(),
-        inventory_level: z.number().int().min(0),
-      }),
-      execute: async ({ confirmed, product_id, inventory_level }) => {
-        if (!confirmed) {
-          return { status: "preview", message: `Will set product ${product_id} inventory to ${inventory_level}. Ask the merchant to confirm.`, operation: "updateProductInventory", args: { product_id, inventory_level } };
-        }
-        const result = u(
-          await bc.products.PUT("/catalog/products/{product_id}", {
-            params: { path: { product_id }, header: { Accept: "application/json", "Content-Type": "application/json" } },
-            body: { inventory_level } as never,
-          }),
-          `PUT /catalog/products/${product_id} (inventory)`,
-        );
-        auditLog({ tool: "updateProductInventory", input: { product_id, inventory_level }, result, timestamp: new Date().toISOString() });
-        return result;
-      },
-    }),
-
-    setProductVisibility: tool({
-      description:
-        "Publish or unpublish a product. FIRST call with confirmed=false to preview, then confirmed=true after merchant confirms.",
-      inputSchema: z.object({
-        confirmed: z.boolean().default(false),
-        product_id: z.number().int().positive(),
-        is_visible: z.boolean(),
-      }),
-      execute: async ({ confirmed, product_id, is_visible }) => {
-        if (!confirmed) {
-          return { status: "preview", message: `Will ${is_visible ? "publish" : "unpublish"} product ${product_id}. Ask the merchant to confirm.`, operation: "setProductVisibility", args: { product_id, is_visible } };
-        }
-        const result = u(
-          await bc.products.PUT("/catalog/products/{product_id}", {
-            params: { path: { product_id }, header: { Accept: "application/json", "Content-Type": "application/json" } },
-            body: { is_visible } as never,
-          }),
-          `PUT /catalog/products/${product_id} (visibility)`,
-        );
-        auditLog({ tool: "setProductVisibility", input: { product_id, is_visible }, result, timestamp: new Date().toISOString() });
-        return result;
-      },
-    }),
-
-    updateProductPrice: tool({
-      description:
-        "Update a product's price. FIRST call with confirmed=false to preview, then confirmed=true after merchant confirms.",
-      inputSchema: z.object({
-        confirmed: z.boolean().default(false),
-        product_id: z.number().int().positive(),
-        price: z.number().optional(),
-        sale_price: z.number().optional(),
-      }),
-      execute: async ({ confirmed, product_id, price, sale_price }) => {
-        if (!confirmed) {
-          return { status: "preview", message: `Will update product ${product_id} price${price !== undefined ? ` to $${price}` : ""}${sale_price !== undefined ? `, sale price to $${sale_price}` : ""}. Ask the merchant to confirm.`, operation: "updateProductPrice", args: { product_id, price, sale_price } };
-        }
-        const body: Record<string, unknown> = {};
-        if (price !== undefined) body.price = price;
-        if (sale_price !== undefined) body.sale_price = sale_price;
-        const result = u(
-          await bc.products.PUT("/catalog/products/{product_id}", {
-            params: { path: { product_id }, header: { Accept: "application/json", "Content-Type": "application/json" } },
-            body: body as never,
-          }),
-          `PUT /catalog/products/${product_id} (price)`,
-        );
-        auditLog({ tool: "updateProductPrice", input: { product_id, ...body }, result, timestamp: new Date().toISOString() });
-        return result;
-      },
-    }),
-
-    deleteCoupon: tool({
-      description:
-        "Delete a coupon by ID. FIRST call with confirmed=false to preview, then confirmed=true after merchant confirms.",
-      inputSchema: z.object({
-        confirmed: z.boolean().default(false),
-        coupon_id: z.number().int().positive(),
-      }),
-      execute: async ({ confirmed, coupon_id }) => {
-        if (!confirmed) {
-          return { status: "preview", message: `Will delete coupon ${coupon_id}. This cannot be undone. Ask the merchant to confirm.`, operation: "deleteCoupon", args: { coupon_id } };
-        }
-        const result = u(
-          await bc.marketing.DELETE("/coupons/{id}", {
-            params: { path: { id: coupon_id }, header: { Accept: "application/json", "Content-Type": "application/json" } },
-          }),
-          `DELETE /v2/coupons/${coupon_id}`,
-        );
-        auditLog({ tool: "deleteCoupon", input: { coupon_id }, result, timestamp: new Date().toISOString() });
-        return result;
-      },
-    }),
-
-    updateOrderStatus: tool({
-      description:
-        "Update an order's status. Common status_id values: 2=Shipped, 3=Partially Shipped, 5=Cancelled, 9=Awaiting Shipment, 10=Completed, 11=Awaiting Fulfillment. FIRST call with confirmed=false to preview, then confirmed=true after merchant confirms.",
-      inputSchema: z.object({
-        confirmed: z.boolean().default(false),
-        order_id: z.number().int().positive(),
-        status_id: z.number().int().describe("New status ID — see description for common values"),
-      }),
-      execute: async ({ confirmed, order_id, status_id }) => {
-        const statusLabels: Record<number, string> = { 2: "Shipped", 3: "Partially Shipped", 5: "Cancelled", 9: "Awaiting Shipment", 10: "Completed", 11: "Awaiting Fulfillment" };
-        const label = statusLabels[status_id] ?? `status ${status_id}`;
-        if (!confirmed) {
-          return { status: "preview", message: `Will change order #${order_id} to "${label}". Ask the merchant to confirm.`, operation: "updateOrderStatus", args: { order_id, status_id, label } };
-        }
-        const result = u(
-          await bc.orders.PUT("/orders/{order_id}", {
-            params: {
-              path: { order_id },
-              header: { Accept: "application/json", "Content-Type": "application/json" },
-            },
-            body: { status_id } as never,
-          }),
-          `PUT /v2/orders/${order_id}`,
-        );
-        auditLog({ tool: "updateOrderStatus", input: { order_id, status_id, label }, result, timestamp: new Date().toISOString() });
-        return result;
-      },
-    }),
-
-    createProduct: tool({
-      description:
-        "Create a new product in the catalog. Requires name, type, weight, and price at minimum. FIRST call with confirmed=false to preview, then confirmed=true after merchant confirms.",
-      inputSchema: z.object({
-        confirmed: z.boolean().default(false),
-        name: z.string(),
-        type: z.enum(["physical", "digital"]).default("physical"),
-        weight: z.number().default(0).describe("Weight in store's weight unit"),
-        price: z.number().describe("Base retail price"),
-        sale_price: z.number().optional(),
-        sku: z.string().optional(),
-        description: z.string().optional(),
-        categories: z.array(z.number().int()).optional().describe("Category IDs to assign"),
-        inventory_level: z.number().int().optional(),
-        is_visible: z.boolean().default(true),
-      }),
-      execute: async (input) => {
-        const { confirmed, ...args } = input;
-        if (!confirmed) {
-          return { status: "preview", message: `Will create product "${args.name}" at $${args.price}. Ask the merchant to confirm.`, operation: "createProduct", args };
-        }
-        const result = u(
-          await bc.products.POST("/catalog/products", {
-            params: { header: { Accept: "application/json", "Content-Type": "application/json" } },
-            body: args as never,
-          }),
-          "POST /v3/catalog/products",
-        );
-        auditLog({ tool: "createProduct", input: args, result, timestamp: new Date().toISOString() });
-        return result;
-      },
-    }),
-  };
-}
-
-interface AuditEntry {
-  tool: string;
-  kind?: "read" | "write";
-  input: unknown;
-  result: unknown;
-  timestamp: string;
-}
-
 // ─── System prompt ─────────────────────────────────────────────────
 
 const SYSTEM_PROMPT = `You are Ask BC, an AI assistant for BigCommerce merchants.
@@ -741,18 +484,20 @@ You have TWO kinds of tools:
 
 2. **Top-level write tools** — \`createCoupon\`, \`updateProductInventory\`, \`setProductVisibility\`, \`updateProductPrice\`, \`deleteCoupon\`, \`updateOrderStatus\`, \`createProduct\`. These mutate store state. They are NOT available inside the sandbox — you must call them directly as top-level tool calls.
 
-## WRITES — TWO-TURN CONFIRMATION
+## WRITES — THE MERCHANT APPROVES ON A CARD
 
-Write tools have a \`confirmed\` parameter. You MUST call them TWICE:
-1. **Preview turn:** Call with \`confirmed: false\`. The tool returns a preview without executing. Show the preview to the merchant and ask them to confirm.
-2. **Execute turn:** After the merchant says "yes", "confirm", "go ahead", or similar, call the SAME tool with \`confirmed: true\` and the SAME arguments. This time it executes for real.
+Call a write tool ONCE, with the final values. The app then shows the merchant a card with the current and new values, and Approve and Decline buttons. Nothing changes until they click Approve. You cannot approve a change, and a "yes" typed in the chat does not approve one.
 
-**Never call a write tool with \`confirmed: true\` on the first mention.** Always preview first. This is a security requirement — the merchant must explicitly confirm before the store is mutated.
+Do not describe a proposed change as done. After the merchant decides, the tool result tells you what happened:
+- \`status: "applied"\` — the change was made. Say so in one sentence.
+- \`status: "refused"\` — nothing was changed. Say why, using the message.
+- \`status: "failed"\` — the store did not confirm it. Say it may or may not have gone through and should be checked. Do not retry by yourself.
+- Declined — nothing was changed. Acknowledge it and do not propose it again unless asked.
 
 **Rules for writes:**
 - **Only call a write tool when the merchant explicitly asks for a change.** Phrases like "create", "update", "publish", "unpublish", "adjust inventory", "mark on sale". Never call a write tool for an informational question.
-- **Always read before you write when you need a product's current state.** For example, to mark a product "out of stock", first call \`execute\` to get the product id by name, then preview the write.
-- **One write per turn.** Don't chain multiple writes. Preview one, wait for confirmation, execute it, then handle the next.
+- **Always read before you write when you need a product's current state.** For example, to mark a product "out of stock", first call \`execute\` to get the product id by name, then call the write tool.
+- **One write per turn.** Don't chain multiple writes. Propose one, wait for the merchant's decision, then handle the next.
 
 ## RULES
 
@@ -955,7 +700,7 @@ export class AskBC extends Think<Env> {
     continuation: boolean;
     body?: Record<string, unknown>;
     system: string;
-  }): Promise<{ model: LanguageModel; system?: string } | void> {
+  }): Promise<{ model: LanguageModel; system?: string; providerOptions: Record<string, unknown> }> {
     await this.ensureCredentials();
 
     // Per-store rate limit: 30 turns / 60s fixed window. Matches the
@@ -973,18 +718,24 @@ export class AskBC extends Think<Env> {
       ? `\n\n## CURRENT CONTEXT\nThe merchant is viewing ${entityContext.type} #${entityContext.id}. Every question in this conversation is implicitly about this ${entityContext.type}. When fetching data, scope queries to this entity.`
       : "";
 
+    // One tool call per step, so there is never more than one card waiting.
+    const providerOptions = { anthropic: { disableParallelToolUse: true } };
+
     if (ctx.continuation) {
       const anthropic = createAnthropic({ apiKey: this.env.ANTHROPIC_API_KEY });
       this._lastModelUsed.push("sonnet-4-6");
       return {
         model: anthropic("claude-sonnet-4-6"),
         ...(contextAddendum ? { system: ctx.system + contextAddendum } : {}),
+        providerOptions,
       };
     }
     this._lastModelUsed.push("haiku-4-5");
-    if (contextAddendum) {
-      return { model: this.getModel(), system: ctx.system + contextAddendum };
-    }
+    return {
+      model: this.getModel(),
+      ...(contextAddendum ? { system: ctx.system + contextAddendum } : {}),
+      providerOptions,
+    };
   }
 
   getSystemPrompt() {
@@ -1034,27 +785,127 @@ export class AskBC extends Think<Env> {
     );
   }
 
+  // ─── Write previews ──────────────────────────────────────────────
+  // One row per proposed change: the values the merchant saw on the card.
+  // writes.ts claims the row when an approved change runs.
+  private _previewTableReady = false;
+
+  private ensurePreviewTable() {
+    if (this._previewTableReady) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS write_preview (
+        tool_call_id TEXT PRIMARY KEY,
+        operation TEXT NOT NULL,
+        args_json TEXT NOT NULL,
+        preview_json TEXT NOT NULL,
+        used_at TEXT,
+        outcome_json TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `);
+    this._previewTableReady = true;
+  }
+
+  private previewStore(): PreviewStore {
+    this.ensurePreviewTable();
+    const sql = this.ctx.storage.sql;
+    return {
+      save: (id, operation, args, preview) => {
+        // Never replace a row: that would reset a used approval.
+        sql.exec(
+          `INSERT OR IGNORE INTO write_preview (tool_call_id, operation, args_json, preview_json) VALUES (?, ?, ?, ?)`,
+          id, operation, JSON.stringify(args), JSON.stringify(preview),
+        );
+      },
+      claim: (id, operation, args) => {
+        const rows = sql.exec<{ preview_json: string }>(
+          `UPDATE write_preview SET used_at = datetime('now')
+           WHERE tool_call_id = ? AND operation = ? AND args_json = ? AND used_at IS NULL
+           RETURNING preview_json`,
+          id, operation, JSON.stringify(args),
+        ).toArray();
+        if (rows[0]) return { state: "approved", preview: JSON.parse(rows[0].preview_json) as WritePreview };
+
+        const used = sql.exec<{ outcome_json: string | null }>(
+          `SELECT outcome_json FROM write_preview WHERE tool_call_id = ? AND operation = ? AND args_json = ?`,
+          id, operation, JSON.stringify(args),
+        ).toArray()[0];
+        if (!used) return { state: "none" };
+        return { state: "used", outcome: used.outcome_json ? (JSON.parse(used.outcome_json) as WriteOutcome) : null };
+      },
+      finish: (id, outcome) => {
+        sql.exec(`UPDATE write_preview SET outcome_json = ? WHERE tool_call_id = ?`, JSON.stringify(outcome), id);
+        this.showOutcome(id, outcome);
+      },
+    };
+  }
+
   /**
-   * Back-compat shim — existing buildWriteTools() callers pass
-   * AuditEntry without the kind field; writes are the default.
+   * An approved change runs in the turn after the card, and Think 0.2 drops a
+   * tool result that belongs to an earlier message. Without this the card would
+   * say "Making the change" forever, and the model would see no result.
    */
-  logWrite(entry: AuditEntry) {
-    this.logTool({ ...entry, kind: "write" });
+  private showOutcome(toolCallId: string, outcome: WriteOutcome) {
+    for (const message of this.messages) {
+      let changed = false;
+      const parts = message.parts.map((part) => {
+        if (!("toolCallId" in part) || part.toolCallId !== toolCallId || part.state !== "approval-responded") return part;
+        changed = true;
+        return { ...part, state: "output-available", output: outcome } as unknown as typeof part;
+      });
+      if (!changed) continue;
+      const updated = { ...message, parts };
+      this.session.updateMessage(updated);
+      this.broadcast(JSON.stringify({ type: "cf_agent_message_updated", message: updated }));
+      return;
+    }
+  }
+
+  /** The browser reads the card's contents from here, never from the model. */
+  @callable()
+  getWritePreview(toolCallId: string): WritePreview | null {
+    this.ensurePreviewTable();
+    const rows = this.ctx.storage.sql.exec<{ preview_json: string }>(
+      `SELECT preview_json FROM write_preview WHERE tool_call_id = ?`,
+      toolCallId,
+    ).toArray();
+    return rows[0] ? (JSON.parse(rows[0].preview_json) as WritePreview) : null;
+  }
+
+  /**
+   * A change still waiting when the conversation has moved on can no longer
+   * run, and the model API rejects a tool call that has no result. Record it
+   * as declined. The chat blocks new messages while a card is waiting, so this
+   * only covers a client that does not.
+   */
+  private declineAbandonedWrites() {
+    const history = this.messages;
+    for (const message of history.slice(0, -1)) {
+      let changed = false;
+      const parts = message.parts.map((part) => {
+        if (!("state" in part) || part.state !== "approval-requested") return part;
+        changed = true;
+        return { ...part, state: "output-denied", approval: { ...part.approval, approved: false } } as unknown as typeof part;
+      });
+      if (changed) this.session.updateMessage({ ...message, parts });
+    }
   }
 
   getTools() {
+    // Think calls getTools() before it reads the history for the model.
+    this.declineAbandonedWrites();
     const bc = this.getBcClients();
 
     // Reads go inside codemode — the model can chain them in a single
     // script with Promise.all, pagination, joins, aggregation.
     const readTools = buildReadTools(this.env, bc);
 
-    // Writes are top-level tools outside the sandbox with two-turn
-    // confirmation pattern [S-3]. Audit log writes to DO SQLite [F-7].
-    // Filter by the store's actual OAuth scope so we don't register tools
-    // the token can't satisfy.
-    const allWriteTools = buildWriteTools(this.env, bc, (entry) => this.logWrite(entry));
-    const writeTools = filterWriteToolsByScope(allWriteTools, this._credentials?.scope ?? "");
+    // Writes are top-level tools outside the sandbox, held for the merchant's
+    // approval [S-3]. Only tools the store's OAuth scope permits are
+    // registered. The audit log goes to DO SQLite [F-7].
+    const writeTools = buildWriteTools(bc, this._credentials?.scope ?? "", this.previewStore(), (entry) =>
+      this.logTool(entry),
+    );
 
     // Wrap the execute tool so every sandbox invocation is audited.
     // Captures the script (truncated) and a result-size proxy. This

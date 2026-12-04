@@ -47,11 +47,10 @@ When you start a new domain, you copy the core and write only the right-hand col
 
 ## Where Ask BC sits today
 
-Ask BC implements most of the core. It falls short in four places, and a new domain should not copy them:
+Ask BC implements most of the core. It falls short in three places, and a new domain should not copy them:
 
 | Gap | Ask BC today | Reference target |
 |---|---|---|
-| Write gate | The model sets `confirmed: true` itself; only the prompt stops a first-call write | The host holds the write until the user approves it in the UI |
 | Tool surface | 22 read tools written by hand over generated types | Generate from the spec, then curate |
 | Evals | None; one smoke endpoint | Golden questions, tool-selection checks, adversarial write cases |
 | Codemode version | `0.3.4`, without connectors or approval pauses | Current release, version pinned |

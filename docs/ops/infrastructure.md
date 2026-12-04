@@ -75,7 +75,7 @@ The four `KV_*` / `REDIS_URL` vars are automatically populated by the Vercel KV 
 
 One `AskBC` instance per store, identified by `storeHash`. Each instance:
 - Maintains session state for the active chat connection (managed by the Think base class)
-- Holds a SQLite `write_audit` table for all confirmed write operations
+- Holds SQLite tables: `tool_audit` (sandbox reads and every write sent to the store) and `write_preview` (what each approval card showed, whether it was used, and the result)
 - Caches BC API client instances after first credential resolution in a turn
 - Has a 30-second Codemode execution timeout per tool invocation
 

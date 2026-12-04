@@ -38,14 +38,16 @@ interface BcEnv {
  * don't explode on the common no-results case.
  */
 const v2EmptyBodyMiddleware: Middleware = {
-  async onResponse({ response }) {
+  async onResponse({ request, response }) {
     if (!response.ok) return;
+    // A successful DELETE is an empty 204. It needs no body, and building a
+    // 204 response with one throws, which made a finished delete look failed.
+    if (response.status === 204 && request.method !== "GET") return;
     const cloned = response.clone();
     const text = await cloned.text();
     if (text.length > 0) return;
     return new Response("[]", {
-      status: response.status,
-      statusText: response.statusText,
+      status: response.status === 204 ? 200 : response.status,
       headers: {
         "content-type": "application/json",
         "x-bc-empty-body-patched": "1",

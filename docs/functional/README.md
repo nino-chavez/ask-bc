@@ -105,29 +105,29 @@ This is the most common source of errors when extending the tool surface:
 
 Write tools execute outside the Codemode sandbox as top-level AI SDK tool calls. They are structurally unavailable inside Codemode — the model cannot call them from generated scripts, only directly.
 
-Every write tool requires a **two-turn confirmation pattern**:
+Every write waits for the merchant to click **Approve** on a card. The Worker enforces this; the model cannot approve its own change:
 
-1. Model calls tool with `confirmed: false` → tool returns a `{status: "preview", operation, args}` object without executing
-2. Model presents the preview to the merchant and asks for confirmation
-3. Merchant confirms ("yes", "go ahead", "confirm", etc.)
-4. Model calls the same tool again with `confirmed: true` and the same arguments → tool executes, logs to audit
+1. The model calls the tool. `needsApproval` reads the current values, stores a preview in the `write_preview` table and holds the call
+2. The browser reads the stored preview with `getWritePreview()` and shows current and new values, what it takes to undo the change, and Approve and Decline buttons
+3. On Approve, the Worker uses up the stored preview and reads the current values again. If they moved, it refuses the change
+4. The store's answer is saved on the card: **Done**, **Not changed** (refused before anything was sent) or **Not confirmed** (the store returned an error, so the merchant should check)
 
-All confirmed writes are recorded in the Durable Object's SQLite `write_audit` table with `store_hash`, `tool_name`, `input_json`, `result_json`, and `created_at`.
+One approval runs once, and only for the arguments on the card. Every write sent to the store is recorded in the Durable Object's SQLite `tool_audit` table with `store_hash`, `tool_name`, `kind`, `input_json`, `result_json` and `created_at`.
 
-| Tool | BC API | What It Does | Preview Returns |
+| Tool | BC API | What It Does | Card Shows |
 |------|--------|-------------|----------------|
-| `createCoupon` | V2 `POST /coupons` | Create a coupon code with type, amount, min_purchase, expiry, max_uses | Preview with all coupon parameters |
-| `updateProductInventory` | V3 `PUT /catalog/products/{id}` | Set `inventory_level` on a product | `"Will set product {id} inventory to {n}"` |
-| `setProductVisibility` | V3 `PUT /catalog/products/{id}` | Set `is_visible: true/false` (publish/unpublish) | `"Will publish/unpublish product {id}"` |
-| `updateProductPrice` | V3 `PUT /catalog/products/{id}` | Update `price` and/or `sale_price` | Shows new price values |
-| `deleteCoupon` | V2 `DELETE /coupons/{id}` | Delete a coupon permanently | Warns this cannot be undone |
-| `updateOrderStatus` | V2 `PUT /orders/{id}` | Set `status_id` on an order | Shows order id and new status label |
-| `createProduct` | V3 `POST /catalog/products` | Create a new product listing with name, type, price, and optional fields | Preview with all product parameters |
+| `createCoupon` | V2 `POST /coupons` | Create a coupon code with type, amount, min_purchase, expiry, max_uses | All coupon details |
+| `updateProductInventory` | V3 `PUT /catalog/products/{id}` | Set `inventory_level` on a product | Product name, current and new stock |
+| `setProductVisibility` | V3 `PUT /catalog/products/{id}` | Set `is_visible: true/false` (publish/unpublish) | Product name, current and new visibility |
+| `updateProductPrice` | V3 `PUT /catalog/products/{id}` | Update `price` and/or `sale_price` | Product name, current and new prices |
+| `deleteCoupon` | V2 `DELETE /coupons/{id}` | Delete a coupon permanently | Coupon name and discount, and that it can't be undone |
+| `updateOrderStatus` | V2 `PUT /orders/{id}` | Set `status_id` on an order | Order number, current and new status |
+| `createProduct` | V3 `POST /catalog/products` | Create a new product listing with name, type, price, and optional fields | All product details |
 
 ### Write Tool Business Rules
 
 - The model must always **read before it writes** when the write depends on knowing the current state. For example, to unpublish a product by name, it first uses `execute` to get the product_id, then previews `setProductVisibility`.
-- Only one write per turn. After previewing one write, the model waits for confirmation before proceeding. If the merchant asks for multiple changes, the model handles them sequentially.
+- Only one write per turn. While a card is waiting, the chat takes no new message. If the merchant asks for multiple changes, the model handles them sequentially.
 - The model only calls write tools when the merchant **explicitly asks for a change** — words like "create", "update", "publish", "unpublish", "adjust", "set", "delete". Informational questions do not trigger writes.
 
 ---

@@ -2,10 +2,11 @@
 
 import { useState, useRef, useEffect, useCallback, type FormEvent, type ReactNode } from 'react';
 import { useAgent } from 'agents/react';
-import { useAgentChat, getToolPartState, getToolCallId, getToolInput } from '@cloudflare/ai-chat/react';
+import { useAgentChat, getToolApproval, getToolPartState, getToolCallId } from '@cloudflare/ai-chat/react';
 import type { UIMessage } from 'ai';
 import { BlockRenderer } from '@/components/chat/blocks';
-import WriteApproval from '@/components/chat/blocks/WriteApproval';
+import WriteApproval, { type WritePreview } from '@/components/chat/blocks/WriteApproval';
+import { getWriteState } from '@/lib/write-state';
 
 const WORKER_HOST = process.env.NEXT_PUBLIC_WORKER_HOST ?? 'localhost:8787';
 const DEFAULT_STORE_HASH = 'cdfqf9k6zf';
@@ -136,11 +137,13 @@ export default function WorkerChatPanel({
   } as Parameters<typeof useAgent>[0]);
 
   const chat = useAgentChat({ agent, body: context ? { entityContext: context } : undefined });
-  const { messages, sendMessage, status, addToolOutput, clearHistory } = chat;
+  const { messages, sendMessage, status, addToolApprovalResponse, clearHistory } = chat;
 
   const isLoading = status === 'submitted' || status === 'streaming';
   const isStreaming = status === 'streaming';
   const isConnected = agent.identified;
+  // A proposed change must be approved or declined before the chat moves on.
+  const awaitingApproval = messages.at(-1)?.parts.some((p) => 'state' in p && p.state === 'approval-requested') ?? false;
   const pad = compact ? '0.75rem 1rem' : '1rem 1.5rem';
 
   // Auto-scroll
@@ -161,23 +164,23 @@ export default function WorkerChatPanel({
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!input.trim() || status !== 'ready') return;
+    if (!input.trim() || status !== 'ready' || awaitingApproval) return;
     sendMessage({ role: 'user', parts: [{ type: 'text', text: input }] });
     setInput('');
   }
 
   function handleSuggestion(text: string) {
-    if (status !== 'ready') return;
+    if (status !== 'ready' || awaitingApproval) return;
     sendMessage({ role: 'user', parts: [{ type: 'text', text }] });
   }
 
-  function approveTool(id: string) { addToolOutput({ toolCallId: id, approved: true } as never); }
-  function denyTool(id: string) { addToolOutput({ toolCallId: id, approved: false } as never); }
+  function answerApproval(approvalId: string, approved: boolean) { addToolApprovalResponse({ id: approvalId, approved }); }
+  function loadPreview(toolCallId: string) { return agent.call('getWritePreview', [toolCallId]) as Promise<WritePreview | null>; }
 
   const lastAssistantText = messages.filter(m => m.role === 'assistant').at(-1)?.parts
     .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
     .map(p => p.text).join('') ?? '';
-  const followUps = !isLoading && messages.length > 0 ? generateFollowUps(lastAssistantText) : [];
+  const followUps = !isLoading && !awaitingApproval && messages.length > 0 ? generateFollowUps(lastAssistantText) : [];
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', background: '#fafbfc', fontFamily: "'Source Sans 3', 'Source Sans Pro', 'Helvetica Neue', Arial, sans-serif", color: '#313440' }}>
@@ -218,8 +221,8 @@ export default function WorkerChatPanel({
               message={m}
               streaming={isStreaming && i === messages.length - 1}
               isLatest={i === messages.length - 1}
-              onApprove={approveTool}
-              onDeny={denyTool}
+              onAnswer={answerApproval}
+              loadPreview={loadPreview}
               onFollowUp={handleSuggestion}
             />
           ))}
@@ -260,8 +263,8 @@ export default function WorkerChatPanel({
       {/* Input */}
       <form onSubmit={handleSubmit} style={{ padding: pad, borderTop: '1px solid #e8e9ef', background: 'white' }}>
         <div style={{ maxWidth: 720, margin: '0 auto', display: 'flex', gap: '0.5rem' }}>
-          <input value={input} onChange={(e) => setInput(e.target.value)} placeholder={isConnected ? 'Ask about your store...' : 'Connecting...'} disabled={!isConnected || isLoading} style={{ flex: 1, padding: '0.625rem 1rem', borderRadius: 8, border: '1px solid #d9dce9', fontSize: '0.875rem', outline: 'none', fontFamily: 'inherit', background: isLoading ? '#fafbfc' : 'white' }} onFocus={(e) => (e.target.style.borderColor = '#3C64F4')} onBlur={(e) => (e.target.style.borderColor = '#d9dce9')} />
-          <button type="submit" disabled={isLoading || !isConnected || !input.trim()} style={{ padding: '0.625rem 1.25rem', borderRadius: 8, border: 'none', background: isLoading || !isConnected || !input.trim() ? '#d9dce9' : '#3C64F4', color: 'white', fontSize: '0.875rem', fontWeight: 500, cursor: isLoading || !isConnected || !input.trim() ? 'not-allowed' : 'pointer', fontFamily: 'inherit' }}>
+          <input value={input} onChange={(e) => setInput(e.target.value)} placeholder={!isConnected ? 'Connecting...' : awaitingApproval ? 'Approve or decline the change above to continue' : 'Ask about your store...'} disabled={!isConnected || isLoading || awaitingApproval} style={{ flex: 1, padding: '0.625rem 1rem', borderRadius: 8, border: '1px solid #d9dce9', fontSize: '0.875rem', outline: 'none', fontFamily: 'inherit', background: isLoading ? '#fafbfc' : 'white' }} onFocus={(e) => (e.target.style.borderColor = '#3C64F4')} onBlur={(e) => (e.target.style.borderColor = '#d9dce9')} />
+          <button type="submit" disabled={isLoading || !isConnected || awaitingApproval || !input.trim()} style={{ padding: '0.625rem 1.25rem', borderRadius: 8, border: 'none', background: isLoading || !isConnected || !input.trim() ? '#d9dce9' : '#3C64F4', color: 'white', fontSize: '0.875rem', fontWeight: 500, cursor: isLoading || !isConnected || !input.trim() ? 'not-allowed' : 'pointer', fontFamily: 'inherit' }}>
             {isLoading ? '...' : 'Send'}
           </button>
         </div>
@@ -298,12 +301,12 @@ interface MessageViewProps {
   message: UIMessage;
   streaming?: boolean;
   isLatest?: boolean;
-  onApprove: (id: string) => void;
-  onDeny: (id: string) => void;
+  onAnswer: (approvalId: string, approved: boolean) => void;
+  loadPreview: (toolCallId: string) => Promise<WritePreview | null>;
   onFollowUp: (text: string) => void;
 }
 
-function MessageView({ message, streaming, onApprove, onDeny }: MessageViewProps) {
+function MessageView({ message, streaming, onAnswer, loadPreview }: MessageViewProps) {
   const [copied, setCopied] = useState(false);
   const [feedback, setFeedback] = useState<'up' | 'down' | null>(null);
   const [showTools, setShowTools] = useState(false);
@@ -347,10 +350,21 @@ function MessageView({ message, streaming, onApprove, onDeny }: MessageViewProps
 
       if (WRITE_TOOLS.has(toolName)) {
         flushText();
-        const toolCallId = getToolCallId(part);
-        const input = getToolInput(part);
-        const mappedState = state === 'waiting-approval' ? 'waiting-approval' : state === 'complete' ? 'complete' : state === 'denied' || state === 'error' ? 'denied' : 'waiting-approval';
-        rendered.push(<WriteApproval key={key++} toolCallId={toolCallId} toolName={toolName} input={input} state={mappedState} onApprove={onApprove} onDeny={onDeny} />);
+        const approvalId = getToolApproval(part)?.id;
+        const output = (part as { output?: { message?: unknown } }).output;
+        const writeState = getWriteState(part as Parameters<typeof getWriteState>[0]);
+        rendered.push(
+          <WriteApproval
+            key={key++}
+            toolCallId={getToolCallId(part)}
+            toolName={toolName}
+            state={writeState}
+            message={(writeState === 'refused' || writeState === 'failed') && typeof output?.message === 'string' ? output.message : undefined}
+            loadPreview={loadPreview}
+            onApprove={() => approvalId && onAnswer(approvalId, true)}
+            onDecline={() => approvalId && onAnswer(approvalId, false)}
+          />,
+        );
       }
     }
   }

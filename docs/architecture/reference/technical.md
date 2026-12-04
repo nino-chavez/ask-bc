@@ -110,7 +110,7 @@ operator clicks Reject
 - **Current primitives that provide this:**
   - AI SDK tool approval (`toolApproval`, which replaces the deprecated per-tool `needsApproval`).
   - Codemode connector tools marked `requiresApproval: true`, which pause `execute()` until `approve()` or `reject()` runs.
-- **Ask BC today:** write tools take a `confirmed` boolean that the model sets itself. This is a known gap; see [decisions.md](decisions.md) D-4.
+- **Ask BC today:** implements this gate with `needsApproval` and a stored preview in `workers/agent-runtime/src/writes.ts`. See [decisions.md](decisions.md) D-4.
 
 ### 7. Tool surface
 
@@ -152,7 +152,7 @@ Answers "how do I…" questions without reading the source. Start with a keyword
 
 Every `execute` call and every write produces one audit row: tenant, tool, truncated input, a result-size proxy, duration and error. Write rows also record who approved them.
 
-- **Ask BC:** DO SQLite `write_audit`, plus an `execute` wrapper in `getTools()` that logs reads.
+- **Ask BC:** DO SQLite `tool_audit`, plus an `execute` wrapper in `getTools()` that logs reads.
 - **Why reads too:** a stolen token used for slow data theft shows up as an unusual rate of `execute` calls.
 
 ### 11. Eval harness

@@ -19,6 +19,7 @@ export interface ToolPartLike {
   state?: string;
   input?: unknown;
   output?: unknown;
+  approval?: { approved?: boolean };
 }
 
 export function getWriteState(part: ToolPartLike): WriteState {
@@ -29,7 +30,8 @@ export function getWriteState(part: ToolPartLike): WriteState {
     case 'approval-requested':
       return 'waiting';
     case 'approval-responded':
-      return 'running';
+      // The click is recorded here before the server answers.
+      return part.approval?.approved === false ? 'declined' : 'running';
     case 'output-denied':
       return 'declined';
     case 'output-available':

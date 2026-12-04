@@ -141,6 +141,7 @@ test("the card only says a change was made when the store confirmed it", () => {
   assert.equal(state("output-available", { status: "failed" }), "failed");
   assert.equal(state("approval-requested"), "waiting");
   assert.equal(state("approval-responded"), "running");
+  assert.equal(getWriteState({ state: "approval-responded", approval: { approved: false } }), "declined");
   assert.equal(state("output-denied"), "declined");
   assert.equal(state("output-error"), "unknown");
   assert.equal(state("input-available"), "preparing");
